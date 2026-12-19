@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+:root {
+  --ink: #0f172a;
+  --teal: #0d9488;
+  --surface: #f8fafc;
+}
+
+.tabular-idr {
+  font-variant-numeric: tabular-nums;
+}
