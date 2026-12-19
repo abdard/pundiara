@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
   ArrowLeftRight,
   Plus,
-  ShieldCheck,
-  Wallet,
+  Eye,
+  EyeOff,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   X,
   AlertCircle,
+  Sparkles,
 } from "lucide-react";
 import {
   fetchWalletState,
@@ -18,11 +22,16 @@ import {
   isLiveApiMode,
   type WalletSummary,
   type LedgerTx,
+  type Pocket,
 } from "./lib/wallet-client";
 
 type ModalMode = "TOPUP" | "WITHDRAW" | "TRANSFER" | "POCKET" | null;
+type LedgerFilter = "ALL" | "TOPUP" | "TRANSFER" | "WITHDRAW";
 
-function formatIdr(amount: number): string {
+const QUICK_AMOUNTS = [50_000, 100_000, 250_000, 500_000, 1_000_000];
+
+function formatIdr(amount: number, masked = false): string {
+  if (masked) return "Rp •••••••";
   return `Rp ${amount.toLocaleString("id-ID")}`;
 }
 
@@ -33,24 +42,17 @@ function LogoPundiara() {
         xmlns="http://www.w3.org/2000/svg"
         viewBox="0 0 64 64"
         fill="none"
-        className="h-9 w-9 shrink-0"
+        className="h-8 w-8 shrink-0"
         aria-hidden="true"
       >
-        <rect width="64" height="64" rx="14" fill="#0F172A" />
+        <rect width="64" height="64" rx="14" fill="#111816" />
         <path
           d="M18 46V18H31.5C37.4 18 41 21.4 41 26.8C41 32.2 37.4 35.6 31.5 35.6H24.2V46H18ZM24.2 30.4H30.8C33.4 30.4 34.9 29 34.9 26.8C34.9 24.6 33.4 23.2 30.8 23.2H24.2V30.4Z"
           fill="#FFFFFF"
         />
         <circle cx="46" cy="43" r="6" fill="#14B8A6" />
       </svg>
-      <div>
-        <span className="block text-base font-bold tracking-tight text-slate-900 leading-none">
-          PUNDIARA
-        </span>
-        <span className="block text-[11px] text-slate-500 mt-0.5">
-          Dompet &amp; Kantong Tabungan
-        </span>
-      </div>
+      <span className="text-base font-bold tracking-tight text-[#111816]">PUNDIARA</span>
     </div>
   );
 }
@@ -59,12 +61,20 @@ export default function App() {
   const [summary, setSummary] = useState<WalletSummary | null>(null);
   const [ledger, setLedger] = useState<LedgerTx[]>([]);
   const [loading, setLoading] = useState(true);
-  const [modal, setModal] = useState<ModalMode>(null);
+  const [hideBalance, setHideBalance] = useState(false);
+  const [filter, setFilter] = useState<LedgerFilter>("ALL");
+  const [expandedTxId, setExpandedTxId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
 
+  const [modal, setModal] = useState<ModalMode>(null);
   const [amountInput, setAmountInput] = useState("250000");
   const [noteInput, setNoteInput] = useState("");
   const [fromId, setFromId] = useState("");
   const [toId, setToId] = useState("");
+  const [autoSplitEnabled, setAutoSplitEnabled] = useState(false);
+  const [autoSplitPercent, setAutoSplitPercent] = useState(20);
+  const [autoSplitPocketId, setAutoSplitPocketId] = useState("");
+
   const [pocketName, setPocketName] = useState("");
   const [pocketTarget, setPocketTarget] = useState("3000000");
   const [submitting, setSubmitting] = useState(false);
@@ -87,12 +97,40 @@ export default function App() {
     reload();
   }, [reload]);
 
-  function openModal(mode: ModalMode) {
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3200);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const savingsPockets = useMemo(
+    () => summary?.pockets.filter((p) => p.kind === "SAVINGS") ?? [],
+    [summary]
+  );
+
+  const filteredLedger = useMemo(() => {
+    if (filter === "ALL") return ledger;
+    return ledger.filter((tx) => tx.type === filter);
+  }, [ledger, filter]);
+
+  function openModal(mode: ModalMode, targetPocket?: Pocket) {
     setError(null);
     setNoteInput("");
+    setAutoSplitEnabled(false);
+
+    if (mode === "TOPUP" && savingsPockets.length > 0) {
+      setAutoSplitPocketId(savingsPockets[0].id);
+    }
+
     if (mode === "TRANSFER" && summary && summary.pockets.length >= 2) {
-      setFromId(summary.pockets[0].id);
-      setToId(summary.pockets[1].id);
+      const main = summary.pockets.find((p) => p.kind === "MAIN") ?? summary.pockets[0];
+      setFromId(main.id);
+      if (targetPocket && targetPocket.id !== main.id) {
+        setToId(targetPocket.id);
+      } else {
+        const other = summary.pockets.find((p) => p.id !== main.id);
+        setToId(other?.id ?? main.id);
+      }
     }
     setModal(mode);
   }
@@ -102,233 +140,345 @@ export default function App() {
     setError(null);
     setSubmitting(true);
     const idempotencyKey = crypto.randomUUID();
+    const amount = Number(amountInput);
 
     try {
       if (modal === "POCKET") {
         await createPocket(pocketName, Number(pocketTarget));
         setPocketName("");
+        setToast(`Kantong "${pocketName.trim()}" dibuat.`);
       } else if (modal === "TOPUP") {
-        await submitTopUp(Number(amountInput), noteInput, idempotencyKey);
+        await submitTopUp(amount, noteInput || "Top-up saldo", idempotencyKey);
+
+        // Optional smart auto-split into chosen savings pocket
+        if (autoSplitEnabled && autoSplitPocketId && summary) {
+          const splitAmount = Math.floor((amount * autoSplitPercent) / 100);
+          const main = summary.pockets.find((p) => p.kind === "MAIN");
+          if (main && splitAmount >= 1000) {
+            await submitTransfer(
+              main.id,
+              autoSplitPocketId,
+              splitAmount,
+              `Auto-split ${autoSplitPercent}% dari top-up`,
+              `${idempotencyKey}-split`
+            );
+          }
+        }
+        setToast(`Top-up ${formatIdr(amount)} berhasil dicatat.`);
       } else if (modal === "WITHDRAW") {
-        await submitWithdraw(Number(amountInput), noteInput, idempotencyKey);
+        await submitWithdraw(amount, noteInput || "Tarik saldo", idempotencyKey);
+        setToast(`Penarikan ${formatIdr(amount)} selesai.`);
       } else if (modal === "TRANSFER") {
-        await submitTransfer(fromId, toId, Number(amountInput), noteInput, idempotencyKey);
+        await submitTransfer(fromId, toId, amount, noteInput || "Pindah antar kantong", idempotencyKey);
+        setToast(`Dana ${formatIdr(amount)} berhasil dipindahkan.`);
       }
       setModal(null);
       await reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Transaksi gagal");
+      setError(err instanceof Error ? err.message : "Transaksi gagal diproses");
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <div className="min-h-screen bg-[#f8fafc] text-slate-900">
-      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between px-4 sm:px-6">
+    <div className="min-h-screen bg-[#f7f8f7] text-[#111816]">
+      {/* Minimalist Top Bar */}
+      <header className="sticky top-0 z-20 border-b border-[#e6e8e6] bg-[#f7f8f7]/90 backdrop-blur">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
           <LogoPundiara />
-          <div className="flex items-center gap-2.5">
+
+          <div className="flex items-center gap-3 text-xs">
             {summary?.integrity.balanced && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-medium text-teal-800">
-                <ShieldCheck className="h-3.5 w-3.5 text-teal-600" />
-                Ledger Seimbang
+              <span className="inline-flex items-center gap-1.5 text-[#0f766e] font-medium">
+                <span className="h-2 w-2 rounded-full bg-[#0f766e]" />
+                Buku besar seimbang
               </span>
             )}
-            <span className="hidden rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 sm:inline-block">
-              {isLiveApiMode ? "AWS Hono API" : "Local Ledger"}
+            <span className="hidden h-3.5 w-px bg-[#d6dbd8] sm:inline-block" />
+            <span className="hidden text-[#5c6662] sm:inline-block">
+              {isLiveApiMode ? "AWS Lambda · Hono" : "Local Double-Entry"}
             </span>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-5xl px-4 py-7 sm:px-6 space-y-8">
-        {/* Total Balance & Quick Actions */}
-        <section className="rounded-2xl bg-slate-900 p-6 text-white sm:p-7">
-          <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
-            <div>
-              <p className="text-sm text-slate-300">Total Saldo Keseluruhan</p>
-              <p className="mt-1.5 text-3xl font-bold tracking-tight tabular-idr sm:text-4xl">
-                {loading || !summary ? "Memuat..." : formatIdr(summary.totalBalance)}
+      {/* Subtle Toast Feedback */}
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl border border-[#0f766e]/20 bg-[#111816] px-4 py-3 text-xs font-medium text-white shadow-lg">
+          <CheckCircle2 className="h-4 w-4 text-teal-400" />
+          <span>{toast}</span>
+        </div>
+      )}
+
+      <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
+        <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+          {/* Left Column (7 cols): Balance & Savings Pockets */}
+          <div className="space-y-8 lg:col-span-7">
+            {/* Clean Balance Sheet */}
+            <section className="rounded-2xl border border-[#e6e8e6] bg-white p-6 sm:p-7">
+              <div className="flex items-center justify-between">
+                <p className="text-sm font-medium text-[#5c6662]">Total saldo aktif</p>
+                <button
+                  type="button"
+                  onClick={() => setHideBalance((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-[#5c6662] hover:bg-[#f2f4f3] hover:text-[#111816]"
+                  aria-label={hideBalance ? "Tampilkan saldo" : "Sembunyikan saldo"}
+                >
+                  {hideBalance ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                  {hideBalance ? "Tampilkan" : "Sembunyikan"}
+                </button>
+              </div>
+
+              <p className="mt-2 text-3xl font-bold tracking-tight text-[#111816] tabular-idr sm:text-4xl">
+                {loading || !summary ? "Memuat..." : formatIdr(summary.totalBalance, hideBalance)}
               </p>
+
               {summary && (
-                <div className="mt-3 flex flex-wrap gap-5 text-xs text-slate-300 tabular-idr">
-                  <span>Dompet Utama: {formatIdr(summary.mainBalance)}</span>
-                  <span>Kantong Tabungan: {formatIdr(summary.savingsBalance)}</span>
+                <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-[#eef0ee] pt-4 text-xs text-[#5c6662] tabular-idr">
+                  <span>
+                    Dompet Utama{" "}
+                    <strong className="font-semibold text-[#111816]">
+                      {formatIdr(summary.mainBalance, hideBalance)}
+                    </strong>
+                  </span>
+                  <span>
+                    Total Kantong Tabungan{" "}
+                    <strong className="font-semibold text-[#0f766e]">
+                      {formatIdr(summary.savingsBalance, hideBalance)}
+                    </strong>
+                  </span>
                 </div>
               )}
-            </div>
 
-            <div className="flex flex-wrap gap-2.5">
-              <button
-                type="button"
-                onClick={() => openModal("TOPUP")}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-teal-400"
-              >
-                <ArrowDownLeft className="h-4 w-4" />
-                Top-Up
-              </button>
-              <button
-                type="button"
-                onClick={() => openModal("TRANSFER")}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2.5 text-sm font-semibold text-slate-900 hover:bg-slate-100"
-              >
-                <ArrowLeftRight className="h-4 w-4" />
-                Pindah Kantong
-              </button>
-              <button
-                type="button"
-                onClick={() => openModal("WITHDRAW")}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-700"
-              >
-                <ArrowUpRight className="h-4 w-4" />
-                Tarik
-              </button>
-            </div>
-          </div>
-        </section>
+              {/* Primary Actions */}
+              <div className="mt-6 flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => openModal("TOPUP")}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#0f766e] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115e59]"
+                >
+                  <ArrowDownLeft className="h-4 w-4" />
+                  Top-Up
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openModal("TRANSFER")}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#d6dbd8] bg-white px-4 py-2.5 text-sm font-semibold text-[#111816] transition-colors hover:bg-[#f2f4f3]"
+                >
+                  <ArrowLeftRight className="h-4 w-4" />
+                  Pindah Kantong
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openModal("WITHDRAW")}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#e6e8e6] bg-[#f7f8f7] px-4 py-2.5 text-sm font-medium text-[#3f4945] transition-colors hover:bg-[#ecefed]"
+                >
+                  <ArrowUpRight className="h-4 w-4" />
+                  Tarik
+                </button>
+              </div>
+            </section>
 
-        {/* Pockets Grid */}
-        <section>
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-lg font-bold text-slate-900">Kantong Keuangan</h2>
-              <p className="text-xs text-slate-500">
-                Pisahkan saldo harian dan target tabungan tanpa tercampur.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => openModal("POCKET")}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
-            >
-              <Plus className="h-4 w-4" />
-              Buat Kantong
-            </button>
-          </div>
-
-          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {summary?.pockets.map((pocket) => (
-              <div
-                key={pocket.id}
-                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5"
-              >
+            {/* Pockets Section */}
+            <section>
+              <div className="flex items-end justify-between">
                 <div>
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500">
-                      <Wallet className="h-3.5 w-3.5 text-teal-600" />
-                      {pocket.kind === "MAIN" ? "Dompet Utama" : "Kantong Tabungan"}
-                    </span>
-                    {pocket.progressPercent !== null && (
-                      <span className="text-xs font-semibold text-teal-700 tabular-idr">
-                        {pocket.progressPercent}%
-                      </span>
-                    )}
-                  </div>
-                  <h3 className="mt-1.5 text-base font-bold text-slate-900">{pocket.name}</h3>
-                  <p className="mt-2 text-xl font-bold text-slate-900 tabular-idr">
-                    {formatIdr(pocket.balance)}
+                  <h2 className="text-base font-bold text-[#111816]">Kantong Tabungan</h2>
+                  <p className="mt-0.5 text-xs text-[#5c6662]">
+                    Klik kantong mana saja untuk langsung mengisi saldo dari Dompet Utama.
                   </p>
                 </div>
-
-                {pocket.targetAmount > 0 && (
-                  <div className="mt-4">
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
-                      <div
-                        className="h-full rounded-full bg-teal-600 transition-all"
-                        style={{ width: `${pocket.progressPercent ?? 0}%` }}
-                      />
-                    </div>
-                    <p className="mt-1.5 text-[11px] text-slate-500 tabular-idr">
-                      Target {formatIdr(pocket.targetAmount)}
-                    </p>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Double-Entry Ledger History */}
-        <section>
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <div>
-              <h2 className="text-lg font-bold text-slate-900">Riwayat Buku Besar (Ledger)</h2>
-              <p className="text-xs text-slate-500">
-                Setiap mutasi tercatat permanen dengan pasangan Debit dan Kredit yang seimbang.
-              </p>
-            </div>
-            {summary && (
-              <span className="text-xs text-slate-500 tabular-idr">
-                {summary.integrity.transactionCount} transaksi · Total Debit = Kredit (
-                {formatIdr(summary.integrity.totalDebits)})
-              </span>
-            )}
-          </div>
-
-          <div className="mt-4 overflow-hidden rounded-xl border border-slate-200 bg-white">
-            <div className="divide-y divide-slate-100">
-              {ledger.map((tx) => (
-                <div
-                  key={tx.id}
-                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
+                <button
+                  type="button"
+                  onClick={() => openModal("POCKET")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#d6dbd8] bg-white px-3 py-1.5 text-xs font-semibold text-[#111816] hover:bg-[#f2f4f3]"
                 >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                          tx.type === "TOPUP"
-                            ? "bg-teal-50 text-teal-800"
-                            : tx.type === "WITHDRAW"
-                            ? "bg-amber-50 text-amber-800"
-                            : "bg-slate-100 text-slate-700"
-                        }`}
-                      >
-                        {tx.type}
-                      </span>
-                      <span className="text-sm font-semibold text-slate-900">{tx.note}</span>
-                    </div>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      {tx.fromAccountName} → {tx.toAccountName}
-                    </p>
-                  </div>
-                  <div className="text-right tabular-idr">
-                    <p
-                      className={`text-sm font-bold ${
-                        tx.type === "TOPUP"
-                          ? "text-teal-700"
-                          : tx.type === "WITHDRAW"
-                          ? "text-slate-900"
-                          : "text-slate-800"
+                  <Plus className="h-3.5 w-3.5" />
+                  Kantong Baru
+                </button>
+              </div>
+
+              <div className="mt-4 divide-y divide-[#e6e8e6] overflow-hidden rounded-2xl border border-[#e6e8e6] bg-white">
+                {summary?.pockets.map((pocket) => {
+                  const isSavings = pocket.kind === "SAVINGS";
+                  return (
+                    <div
+                      key={pocket.id}
+                      onClick={() => isSavings && openModal("TRANSFER", pocket)}
+                      className={`flex flex-col gap-3 p-5 transition-colors sm:flex-row sm:items-center sm:justify-between ${
+                        isSavings ? "cursor-pointer hover:bg-[#f9fbfa]" : ""
                       }`}
                     >
-                      {tx.type === "TOPUP" ? "+" : tx.type === "WITHDRAW" ? "-" : ""}
-                      {formatIdr(tx.amount)}
-                    </p>
-                    <p className="text-[11px] text-slate-400">
-                      {new Date(tx.createdAt).toLocaleTimeString("id-ID", {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })}
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <h3 className="font-semibold text-[#111816]">{pocket.name}</h3>
+                          <span className="text-[11px] text-[#5c6662]">
+                            {isSavings ? "Tabungan" : "Utama"}
+                          </span>
+                        </div>
+
+                        {pocket.targetAmount > 0 && (
+                          <div className="mt-2.5 max-w-xs">
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#edf0ee]">
+                              <div
+                                className="h-full rounded-full bg-[#0f766e] transition-all"
+                                style={{ width: `${pocket.progressPercent ?? 0}%` }}
+                              />
+                            </div>
+                            <p className="mt-1 text-[11px] text-[#5c6662] tabular-idr">
+                              {pocket.progressPercent}% dari target {formatIdr(pocket.targetAmount, hideBalance)}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 sm:justify-end">
+                        <span className="text-base font-bold text-[#111816] tabular-idr">
+                          {formatIdr(pocket.balance, hideBalance)}
+                        </span>
+                        {isSavings && (
+                          <span className="rounded-md bg-[#edf7f6] px-2.5 py-1 text-[11px] font-semibold text-[#0f766e]">
+                            Isi
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           </div>
-        </section>
+
+          {/* Right Column (5 cols): Interactive Double-Entry Ledger */}
+          <aside className="lg:col-span-5">
+            <div className="rounded-2xl border border-[#e6e8e6] bg-white">
+              <div className="border-b border-[#eef0ee] px-5 py-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-base font-bold text-[#111816]">Mutasi &amp; Buku Besar</h2>
+                  <span className="text-xs text-[#5c6662] tabular-idr">
+                    {filteredLedger.length} entri
+                  </span>
+                </div>
+
+                {/* Compact Filter Pills */}
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ["ALL", "Semua"],
+                      ["TOPUP", "Top-Up"],
+                      ["TRANSFER", "Pindah"],
+                      ["WITHDRAW", "Tarik"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setFilter(key)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                        filter === key
+                          ? "bg-[#111816] text-white"
+                          : "bg-[#f2f4f3] text-[#5c6662] hover:text-[#111816]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="divide-y divide-[#eef0ee] max-h-[540px] overflow-y-auto">
+                {filteredLedger.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-[#5c6662]">
+                    Belum ada transaksi pada kategori ini.
+                  </p>
+                ) : (
+                  filteredLedger.map((tx) => {
+                    const isOpen = expandedTxId === tx.id;
+                    return (
+                      <div key={tx.id} className="px-5 py-3.5">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedTxId(isOpen ? null : tx.id)}
+                          className="flex w-full items-start justify-between gap-3 text-left"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-semibold text-[#111816]">
+                              {tx.note}
+                            </p>
+                            <p className="mt-0.5 text-xs text-[#5c6662]">
+                              {tx.fromAccountName} → {tx.toAccountName}
+                            </p>
+                          </div>
+
+                          <div className="shrink-0 text-right tabular-idr">
+                            <p
+                              className={`text-sm font-bold ${
+                                tx.type === "TOPUP"
+                                  ? "text-[#0f766e]"
+                                  : tx.type === "WITHDRAW"
+                                  ? "text-[#b45309]"
+                                  : "text-[#111816]"
+                              }`}
+                            >
+                              {tx.type === "TOPUP" ? "+" : tx.type === "WITHDRAW" ? "-" : ""}
+                              {formatIdr(tx.amount, hideBalance)}
+                            </p>
+                            <span className="inline-flex items-center gap-0.5 text-[11px] text-[#838e89]">
+                              {new Date(tx.createdAt).toLocaleTimeString("id-ID", {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
+                              {isOpen ? (
+                                <ChevronUp className="h-3 w-3" />
+                              ) : (
+                                <ChevronDown className="h-3 w-3" />
+                              )}
+                            </span>
+                          </div>
+                        </button>
+
+                        {/* Expandable Double-Entry Audit Proof */}
+                        {isOpen && (
+                          <div className="mt-3 rounded-lg border border-[#e6e8e6] bg-[#f7f8f7] p-3 text-[11px] text-[#3f4945] space-y-1 tabular-idr">
+                            <div className="flex justify-between">
+                              <span className="font-semibold text-[#5c6662]">DEBIT</span>
+                              <span>
+                                {tx.fromAccountName} ({formatIdr(tx.amount, hideBalance)})
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="font-semibold text-[#0f766e]">CREDIT</span>
+                              <span>
+                                {tx.toAccountName} ({formatIdr(tx.amount, hideBalance)})
+                              </span>
+                            </div>
+                            <div className="flex justify-between border-t border-[#e6e8e6] pt-1.5 text-[10px] text-[#78837e]">
+                              <span>ID Transaksi</span>
+                              <span className="font-mono">{tx.id}</span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </aside>
+        </div>
       </main>
 
-      {/* Action Modal */}
+      {/* Focused Action Modal */}
       {modal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#111816]/45 p-4 backdrop-blur-[2px]"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl">
-            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
-              <h3 className="text-base font-bold text-slate-900">
+          <div className="w-full max-w-md rounded-2xl border border-[#e6e8e6] bg-white shadow-xl">
+            <div className="flex items-center justify-between border-b border-[#eef0ee] px-6 py-4">
+              <h3 className="text-base font-bold text-[#111816]">
                 {modal === "TOPUP" && "Top-Up Dompet Utama"}
                 {modal === "WITHDRAW" && "Tarik Saldo"}
                 {modal === "TRANSFER" && "Pindah Dana Antar Kantong"}
@@ -337,7 +487,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setModal(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                className="rounded-lg p-1 text-[#5c6662] hover:bg-[#f2f4f3]"
                 aria-label="Tutup"
               >
                 <X className="h-5 w-5" />
@@ -346,7 +496,7 @@ export default function App() {
 
             <form onSubmit={handleSubmit} className="space-y-4 px-6 py-5">
               {error && (
-                <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800">
+                <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
                   <span>{error}</span>
                 </div>
@@ -355,7 +505,7 @@ export default function App() {
               {modal === "POCKET" ? (
                 <>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700">
+                    <label className="block text-xs font-semibold text-[#3f4945]">
                       Nama kantong
                     </label>
                     <input
@@ -364,12 +514,12 @@ export default function App() {
                       minLength={2}
                       value={pocketName}
                       onChange={(e) => setPocketName(e.target.value)}
-                      placeholder="Contoh: Dana Liburan"
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+                      placeholder="Contoh: Dana Pendidikan"
+                      className="mt-1.5 w-full rounded-xl border border-[#d6dbd8] px-3.5 py-2.5 text-sm focus:border-[#0f766e] focus:outline-none"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700">
+                    <label className="block text-xs font-semibold text-[#3f4945]">
                       Target tabungan (Rp)
                     </label>
                     <input
@@ -379,7 +529,7 @@ export default function App() {
                       required
                       value={pocketTarget}
                       onChange={(e) => setPocketTarget(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-idr focus:border-teal-600 focus:outline-none"
+                      className="mt-1.5 w-full rounded-xl border border-[#d6dbd8] px-3.5 py-2.5 text-sm tabular-idr focus:border-[#0f766e] focus:outline-none"
                     />
                   </div>
                 </>
@@ -388,11 +538,11 @@ export default function App() {
                   {modal === "TRANSFER" && summary && (
                     <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-xs font-semibold text-slate-700">Dari</label>
+                        <label className="block text-xs font-semibold text-[#3f4945]">Dari</label>
                         <select
                           value={fromId}
                           onChange={(e) => setFromId(e.target.value)}
-                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                          className="mt-1.5 w-full rounded-xl border border-[#d6dbd8] bg-white px-3 py-2.5 text-xs focus:border-[#0f766e] focus:outline-none"
                         >
                           {summary.pockets.map((p) => (
                             <option key={p.id} value={p.id}>
@@ -402,11 +552,11 @@ export default function App() {
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-700">Ke</label>
+                        <label className="block text-xs font-semibold text-[#3f4945]">Ke</label>
                         <select
                           value={toId}
                           onChange={(e) => setToId(e.target.value)}
-                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                          className="mt-1.5 w-full rounded-xl border border-[#d6dbd8] bg-white px-3 py-2.5 text-xs focus:border-[#0f766e] focus:outline-none"
                         >
                           {summary.pockets.map((p) => (
                             <option key={p.id} value={p.id}>
@@ -419,8 +569,8 @@ export default function App() {
                   )}
 
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700">
-                      Nominal (Rp — bilangan bulat)
+                    <label className="block text-xs font-semibold text-[#3f4945]">
+                      Nominal (Rp)
                     </label>
                     <input
                       type="number"
@@ -429,40 +579,95 @@ export default function App() {
                       required
                       value={amountInput}
                       onChange={(e) => setAmountInput(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-idr focus:border-teal-600 focus:outline-none"
+                      className="mt-1.5 w-full rounded-xl border border-[#d6dbd8] px-3.5 py-2.5 text-base font-semibold tabular-idr focus:border-[#0f766e] focus:outline-none"
                     />
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {QUICK_AMOUNTS.map((val) => (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => setAmountInput(String(val))}
+                          className="rounded-lg border border-[#e6e8e6] bg-[#f7f8f7] px-2.5 py-1 text-[11px] font-medium text-[#3f4945] hover:border-[#0f766e] hover:text-[#0f766e] tabular-idr"
+                        >
+                          {val >= 1_000_000 ? `${val / 1_000_000} jt` : `${val / 1_000} rb`}
+                        </button>
+                      ))}
+                    </div>
                   </div>
 
+                  {/* Smart Auto-Split on Top-Up */}
+                  {modal === "TOPUP" && savingsPockets.length > 0 && (
+                    <div className="rounded-xl border border-[#e6e8e6] bg-[#f7f8f7] p-3.5">
+                      <label className="flex cursor-pointer items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#111816]">
+                          <Sparkles className="h-3.5 w-3.5 text-[#0f766e]" />
+                          Sisihkan otomatis ke tabungan
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={autoSplitEnabled}
+                          onChange={(e) => setAutoSplitEnabled(e.target.checked)}
+                          className="h-4 w-4 accent-[#0f766e]"
+                        />
+                      </label>
+
+                      {autoSplitEnabled && (
+                        <div className="mt-3 grid grid-cols-2 gap-2.5">
+                          <select
+                            value={autoSplitPercent}
+                            onChange={(e) => setAutoSplitPercent(Number(e.target.value))}
+                            className="rounded-lg border border-[#d6dbd8] bg-white px-2.5 py-1.5 text-xs tabular-idr"
+                          >
+                            <option value={10}>10% otomatis</option>
+                            <option value={20}>20% otomatis</option>
+                            <option value={30}>30% otomatis</option>
+                          </select>
+                          <select
+                            value={autoSplitPocketId}
+                            onChange={(e) => setAutoSplitPocketId(e.target.value)}
+                            className="rounded-lg border border-[#d6dbd8] bg-white px-2.5 py-1.5 text-xs"
+                          >
+                            {savingsPockets.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700">
-                      Catatan <span className="font-normal text-slate-400">(opsional)</span>
+                    <label className="block text-xs font-semibold text-[#3f4945]">
+                      Catatan <span className="font-normal text-[#838e89]">(opsional)</span>
                     </label>
                     <input
                       type="text"
                       maxLength={160}
                       value={noteInput}
                       onChange={(e) => setNoteInput(e.target.value)}
-                      placeholder="Contoh: Sisihkan bonus proyek"
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+                      placeholder="Contoh: Gaji proyek freelance"
+                      className="mt-1.5 w-full rounded-xl border border-[#d6dbd8] px-3.5 py-2 text-sm focus:border-[#0f766e] focus:outline-none"
                     />
                   </div>
                 </>
               )}
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2 border-t border-[#eef0ee] pt-4">
                 <button
                   type="button"
                   onClick={() => setModal(null)}
-                  className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  className="rounded-xl border border-[#d6dbd8] px-4 py-2 text-xs font-semibold text-[#3f4945] hover:bg-[#f2f4f3]"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                  className="rounded-xl bg-[#0f766e] px-4 py-2 text-xs font-semibold text-white hover:bg-[#115e59] disabled:opacity-60"
                 >
-                  {submitting ? "Memproses..." : "Simpan"}
+                  {submitting ? "Memproses..." : "Konfirmasi"}
                 </button>
               </div>
             </form>

@@ -1,9 +1,19 @@
 @import "tailwindcss";
 
 :root {
-  --ink: #0f172a;
-  --teal: #0d9488;
-  --surface: #f8fafc;
+  --canvas: #f7f8f7;
+  --surface: #ffffff;
+  --ink: #111816;
+  --muted: #5c6662;
+  --hairline: #e6e8e6;
+  --jade: #0f766e;
+}
+
+body {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
 .tabular-idr {
